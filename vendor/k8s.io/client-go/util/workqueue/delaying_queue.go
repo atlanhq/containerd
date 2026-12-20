@@ -22,6 +22,7 @@ import (
 	"time"
 
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
+	"k8s.io/klog/v2"
 	"k8s.io/utils/clock"
 )
 
@@ -46,6 +47,10 @@ type DelayingQueueConfig = TypedDelayingQueueConfig[any]
 
 // TypedDelayingQueueConfig specifies optional configurations to customize a DelayingInterface.
 type TypedDelayingQueueConfig[T comparable] struct {
+	// An optional logger. The name of the queue does *not* get added to it, this should
+	// be done by the caller if desired.
+	Logger *klog.Logger
+
 	// Name for the queue. If unnamed, the metrics will not be registered.
 	Name string
 
@@ -66,13 +71,16 @@ type TypedDelayingQueueConfig[T comparable] struct {
 //
 // Deprecated: use NewTypedDelayingQueue instead.
 func NewDelayingQueue() DelayingInterface {
+	//nolint:logcheck // Cannot provide Logger here.
 	return NewDelayingQueueWithConfig(DelayingQueueConfig{})
 }
 
 // NewTypedDelayingQueue constructs a new workqueue with delayed queuing ability.
 // NewTypedDelayingQueue does not emit metrics. For use with a MetricsProvider, please use
 // NewTypedDelayingQueueWithConfig instead and specify a name.
+// The returned queue implements Pausable.
 func NewTypedDelayingQueue[T comparable]() TypedDelayingInterface[T] {
+	//nolint:logcheck // Cannot provide Logger here.
 	return NewTypedDelayingQueueWithConfig(TypedDelayingQueueConfig[T]{})
 }
 
@@ -92,8 +100,13 @@ func TypedNewDelayingQueue[T comparable]() TypedDelayingInterface[T] {
 }
 
 // NewTypedDelayingQueueWithConfig constructs a new workqueue with options to
-// customize different properties.
+// customize different properties. The returned queue implements Pausable when
+// the queue it wraps.
 func NewTypedDelayingQueueWithConfig[T comparable](config TypedDelayingQueueConfig[T]) TypedDelayingInterface[T] {
+	logger := klog.Background()
+	if config.Logger != nil {
+		logger = *config.Logger
+	}
 	if config.Clock == nil {
 		config.Clock = clock.RealClock{}
 	}
@@ -106,13 +119,19 @@ func NewTypedDelayingQueueWithConfig[T comparable](config TypedDelayingQueueConf
 		})
 	}
 
-	return newDelayingQueue(config.Clock, config.Queue, config.Name, config.MetricsProvider)
+	ret := newDelayingQueue(logger, config.Clock, config.Queue, config.Name, config.MetricsProvider)
+	if _, ok := config.Queue.(Pausable); ok {
+		return &pausableDelayingType[T]{ret}
+	}
+	return ret
 }
 
 // NewDelayingQueueWithCustomQueue constructs a new workqueue with ability to
 // inject custom queue Interface instead of the default one
+//
 // Deprecated: Use NewDelayingQueueWithConfig instead.
 func NewDelayingQueueWithCustomQueue(q Interface, name string) DelayingInterface {
+	//nolint:logcheck // Cannot provide Logger here.
 	return NewDelayingQueueWithConfig(DelayingQueueConfig{
 		Name:  name,
 		Queue: q,
@@ -120,22 +139,26 @@ func NewDelayingQueueWithCustomQueue(q Interface, name string) DelayingInterface
 }
 
 // NewNamedDelayingQueue constructs a new named workqueue with delayed queuing ability.
+//
 // Deprecated: Use NewDelayingQueueWithConfig instead.
 func NewNamedDelayingQueue(name string) DelayingInterface {
+	//nolint:logcheck // Cannot provide Logger here.
 	return NewDelayingQueueWithConfig(DelayingQueueConfig{Name: name})
 }
 
 // NewDelayingQueueWithCustomClock constructs a new named workqueue
 // with ability to inject real or fake clock for testing purposes.
+//
 // Deprecated: Use NewDelayingQueueWithConfig instead.
 func NewDelayingQueueWithCustomClock(clock clock.WithTicker, name string) DelayingInterface {
+	//nolint:logcheck // Cannot provide Logger here.
 	return NewDelayingQueueWithConfig(DelayingQueueConfig{
 		Name:  name,
 		Clock: clock,
 	})
 }
 
-func newDelayingQueue[T comparable](clock clock.WithTicker, q TypedInterface[T], name string, provider MetricsProvider) *delayingType[T] {
+func newDelayingQueue[T comparable](logger klog.Logger, clock clock.WithTicker, q TypedInterface[T], name string, provider MetricsProvider) *delayingType[T] {
 	ret := &delayingType[T]{
 		TypedInterface:  q,
 		clock:           clock,
@@ -145,7 +168,7 @@ func newDelayingQueue[T comparable](clock clock.WithTicker, q TypedInterface[T],
 		metrics:         newRetryMetrics(name, provider),
 	}
 
-	go ret.waitingLoop()
+	go ret.waitingLoop(logger)
 	return ret
 }
 
@@ -236,6 +259,23 @@ func (q *delayingType[T]) ShutDown() {
 	})
 }
 
+// pausableDelayingType is the delaying queue returned when the wrapped queue
+// implements Pausable, so that a delaying queue only satisfies Pausable when
+// Pause actually takes effect.
+type pausableDelayingType[T comparable] struct {
+	*delayingType[T]
+}
+
+// Pause stops Get from returning items until Resume or ShutDown is called.
+func (q *pausableDelayingType[T]) Pause() {
+	q.TypedInterface.(Pausable).Pause()
+}
+
+// Resume allows Get to return items again after Pause.
+func (q *pausableDelayingType[T]) Resume() {
+	q.TypedInterface.(Pausable).Resume()
+}
+
 // AddAfter adds the given item to the work queue after the given delay
 func (q *delayingType[T]) AddAfter(item T, duration time.Duration) {
 	// don't add if we're already shutting down
@@ -264,8 +304,8 @@ func (q *delayingType[T]) AddAfter(item T, duration time.Duration) {
 const maxWait = 10 * time.Second
 
 // waitingLoop runs until the workqueue is shutdown and keeps a check on the list of items to be added.
-func (q *delayingType[T]) waitingLoop() {
-	defer utilruntime.HandleCrash()
+func (q *delayingType[T]) waitingLoop(logger klog.Logger) {
+	defer utilruntime.HandleCrashWithLogger(logger)
 
 	// Make a placeholder channel to use when there are no items in our list
 	never := make(<-chan time.Time)
